@@ -12,6 +12,8 @@ urlFragment: "ms-identity-node"
 
 # Express web application built with MSAL Node and Microsoft identity platform
 
+For sample CI, protected lab setup and the dependency updater, see the [maintenance harness](docs/maintenance-harness.md).
+
 This sample demonstrates how to use [MSAL Node](https://www.npmjs.com/package/@azure/msal-node) to login, logout and acquire an access token for a protected resource such as Microsoft Graph.
 
 ## Features

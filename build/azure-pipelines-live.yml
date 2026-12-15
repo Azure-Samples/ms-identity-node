@@ -1,0 +1,61 @@
+# Queue only via the reviewed default-branch workflow; enforce branch controls outside YAML.
+trigger: none
+pr: none
+parameters:
+  - name: head
+    type: string
+  - name: pull
+    type: string
+pool:
+  vmImage: ubuntu-latest
+stages:
+  - stage: Live
+    jobs:
+      - deployment: Browser
+        environment: ms-identity-node-lab
+        variables:
+          - group: ms-identity-node-lab-kv
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: none
+                - checkout: self
+                  persistCredentials: false
+                - task: NodeTool@0
+                  inputs: {versionSpec: '20.x'}
+                - bash: |
+                    set -euo pipefail
+                    mkdir -p "$RESULTS"
+                    echo 'NOT RUN browser Graph session' > "$RESULTS/live.txt"
+                    [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PULL" =~ ^[1-9][0-9]*$ ]]
+                    test "$BUILD_SOURCEBRANCH" = refs/heads/main
+                    case "$BUILD_REPOSITORY_NAME" in Azure-Samples/ms-identity-node|hossnrabbit/ms-identity-node) ;; *) exit 1 ;; esac
+                    git fetch --no-tags "https://github.com/$BUILD_REPOSITORY_NAME.git" "refs/pull/$PULL/head"
+                    test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
+                    git worktree add --detach "$AGENT_TEMPDIRECTORY/sample" "$HEAD_SHA"
+                    (cd "$AGENT_TEMPDIRECTORY/sample/App" && npm ci --ignore-scripts --engine-strict --no-audit)
+                    python -m venv "$AGENT_TEMPDIRECTORY/browser"
+                    "$AGENT_TEMPDIRECTORY/browser/bin/pip" install 'selenium==4.32.0'
+                  displayName: Verify approved head and prepare browser (no lab secrets)
+                  env:
+                    HEAD_SHA: ${{ parameters.head }}
+                    PULL: ${{ parameters.pull }}
+                    RESULTS: $(Build.ArtifactStagingDirectory)/results
+                - bash: |
+                    set -euo pipefail
+                    export CHROME_DRIVER="$(command -v chromedriver)"
+                    "$AGENT_TEMPDIRECTORY/browser/bin/python" maintenance/live.py "$AGENT_TEMPDIRECTORY/sample/App"
+                    grep -Fxq 'PASS browser sign-in, callback and Graph /me matched lab user' "$LIVE_RESULTS"
+                  displayName: Exercise approved sample against real Graph
+                  env:
+                    LIVE_RESULTS: $(Build.ArtifactStagingDirectory)/results/live.txt
+                    TENANT_ID: $(lab-tenant-id)
+                    CLIENT_ID: $(lab-client-id)
+                    CLIENT_SECRET: $(lab-client-secret)
+                    LAB_USER_ID: $(lab-user-id)
+                    LAB_USERNAME: $(lab-username)
+                    LAB_PASSWORD: $(lab-password)
+                - publish: $(Build.ArtifactStagingDirectory)/results
+                  artifact: live-results
+                  condition: always()
