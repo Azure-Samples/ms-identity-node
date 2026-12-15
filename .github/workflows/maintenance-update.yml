@@ -1,0 +1,153 @@
+name: Plan and publish MSAL Node update
+on: workflow_dispatch
+permissions:
+  contents: read
+  pull-requests: read
+concurrency: maintenance-msal-node
+jobs:
+  plan:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.repository == 'Azure-Samples/ms-identity-node' ||
+      (github.repository == 'hossnrabbit/ms-identity-node' && github.event.repository.fork && vars.MAINTENANCE_FORK_TEST == 'true'))
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - id: plan
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          trap 'echo "BLOCKED: planner could not verify the baseline, release, runtime policy or open PR evidence." >> "$GITHUB_STEP_SUMMARY"' ERR
+          python maintenance/updater.py plan > "$RUNNER_TEMP/plan.json"
+          cat "$RUNNER_TEMP/plan.json" >> "$GITHUB_STEP_SUMMARY"
+          echo "plan=$(cat "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          echo "status=$(jq -er .status "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+  implement:
+    needs: plan
+    if: needs.plan.outputs.status == 'ready'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: {node-version: 22}
+      - working-directory: App
+        env: {PLAN: '${{ needs.plan.outputs.plan }}'}
+        run: |
+          npm install --ignore-scripts --package-lock-only --no-audit --no-fund \
+            "@azure/msal-node@^$(jq -er .latest <<< "$PLAN")" --registry=https://registry.npmjs.org
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate
+          path: |
+            App/package.json
+            App/package-lock.json
+          if-no-files-found: error
+  validate:
+    needs: [plan, implement]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.plan).runtimes }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: candidate, path: App}
+      - env: {PLAN: '${{ needs.plan.outputs.plan }}'}
+        run: python maintenance/updater.py validate <(echo "$PLAN")
+        shell: bash
+      - if: matrix.node == 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: {node-version: 22}
+      - if: matrix.node == 20
+        name: Reproduce both files independently from the base
+        env: {PLAN: '${{ needs.plan.outputs.plan }}'}
+        run: |
+          mkdir "$RUNNER_TEMP/reproduce"
+          for file in package.json package-lock.json; do git show "HEAD:App/$file" > "$RUNNER_TEMP/reproduce/$file"; done
+          cd "$RUNNER_TEMP/reproduce"
+          npm install --ignore-scripts --package-lock-only --no-audit --no-fund \
+            "@azure/msal-node@^$(jq -er .latest <<< "$PLAN")" --registry=https://registry.npmjs.org
+          for file in package.json package-lock.json; do cmp "$file" "$GITHUB_WORKSPACE/App/$file"; done
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ matrix.node }}
+      - run: bash maintenance/check.sh
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-results-${{ matrix.node }}
+          path: ${{ runner.temp }}/sample-results.txt
+          if-no-files-found: error
+  publish:
+    needs: [plan, validate]
+    runs-on: ubuntu-latest
+    environment: maintenance-publisher
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Check candidate as data only
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          FORK_APP: ${{ vars.MAINTENANCE_FORK_APP_SLUG }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REPOSITORY" == hossnrabbit/ms-identity-node ]]; then
+            [[ "$FORK_APP" =~ ^[a-z0-9-]+$ && "$FORK_APP" != id4s-sample-maintenance-automation ]]
+          fi
+          cp "$RUNNER_TEMP/candidate/"{package.json,package-lock.json} App/
+          python maintenance/updater.py validate <(echo "$PLAN")
+          bot=id4s-sample-maintenance-automation
+          if [[ "$GITHUB_REPOSITORY" == hossnrabbit/ms-identity-node ]]; then bot="$FORK_APP"; fi
+          git config user.name "$bot[bot]"
+          git config user.email "$bot[bot]@users.noreply.github.com"
+          git switch -c "maintenance/msal-node-$(jq -er .latest <<< "$PLAN")"
+          git add -- App/package{,-lock}.json
+          git commit -m "Update MSAL Node to $(jq -er .latest <<< "$PLAN")"
+      - name: Recheck trusted base, registry evidence and open PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.plan.outputs.plan }}
+        id: recheck
+        run: |
+          git restore --source="$GITHUB_SHA" --worktree -- App/package{,-lock}.json
+          fresh=$(python maintenance/updater.py plan)
+          if [[ $(jq -r .status <<< "$fresh") == skip ]]; then echo "Overlapping update: skip" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          test "$fresh" = "$PLAN"
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+      - if: steps.recheck.outputs.publish == 'true'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ms-identity-node
+          permission-contents: write
+          permission-pull-requests: write
+      - if: steps.recheck.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          FORK_APP: ${{ vars.MAINTENANCE_FORK_APP_SLUG }}
+          PLAN: ${{ needs.plan.outputs.plan }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          expected=id4s-sample-maintenance-automation
+          if [[ "$GITHUB_REPOSITORY" == hossnrabbit/ms-identity-node ]]; then expected="$FORK_APP"; fi
+          test "$APP_SLUG" = "$expected"
+          branch=$(git branch --show-current)
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$branch" \
+            --title "Update MSAL Node to $(jq -r .latest <<< "$PLAN")" \
+            --body "$(jq -r '"\(.current) → \(.latest). [Release](\(.release)) · [source](\(.source)). Locked install and mocked session passed on Node \(.runtimes). Protected live validation pending."' <<< "$PLAN")"

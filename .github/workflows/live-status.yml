@@ -1,0 +1,90 @@
+name: Protected browser validation
+on:
+  workflow_dispatch:
+    inputs:
+      pull: {description: 'Reviewed same-repository updater PR number', required: true}
+      head: {description: 'Reviewed exact head SHA', required: true}
+permissions: {}
+jobs:
+  identify:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.repository == 'Azure-Samples/ms-identity-node' ||
+      (github.repository == 'hossnrabbit/ms-identity-node' && github.event.repository.fork && vars.MAINTENANCE_FORK_TEST == 'true'))
+    runs-on: ubuntu-latest
+    permissions: {pull-requests: read, statuses: write}
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ inputs.pull }}
+          HEAD: ${{ inputs.head }}
+          FORK_APP: ${{ vars.MAINTENANCE_FORK_APP_SLUG }}
+        run: |
+          [[ "$HEAD" =~ ^[0-9a-f]{40}$ && "$PULL" =~ ^[1-9][0-9]*$ ]]
+          bot=id4s-sample-maintenance-automation
+          if [[ "$GITHUB_REPOSITORY" == hossnrabbit/ms-identity-node ]]; then
+            [[ "$FORK_APP" =~ ^[a-z0-9-]+$ && "$FORK_APP" != "$bot" ]]
+            bot="$FORK_APP"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL" | jq -e --arg head "$HEAD" --arg repo "$GITHUB_REPOSITORY" --arg bot "$bot[bot]" \
+            '.state=="open" and .head.sha==$head and .head.repo.full_name==$repo and (.head.ref|startswith("maintenance/msal-node-")) and .user.login==$bot' >/dev/null
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context=lab/browser-graph \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+  lab:
+    needs: identify
+    environment: maintenance-live-dispatch
+    permissions: {id-token: write}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6
+        with:
+          client-id: ${{ vars.ADO_QUEUE_CLIENT_ID }}
+          tenant-id: ${{ vars.ADO_TENANT_ID }}
+          allow-no-subscriptions: true
+      - env:
+          ADO: ${{ vars.ADO_PROJECT_URL }}
+          PIPELINE: ${{ vars.ADO_PIPELINE_ID }}
+          HEAD: ${{ inputs.head }}
+          PULL: ${{ inputs.pull }}
+        run: |
+          set -euo pipefail
+          [[ "$ADO" =~ ^https://dev\.azure\.com/[a-zA-Z0-9_-]+/[a-zA-Z0-9_%.-]+$ && "$PIPELINE" =~ ^[1-9][0-9]*$ ]]
+          endpoint="$ADO/_apis/pipelines/$PIPELINE/runs"
+          ado() {
+            local token
+            token=$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv)
+            curl --fail --silent --show-error --max-time 45 -H "Authorization: Bearer $token" "$@"
+          }
+          body=$(jq -n --arg head "$HEAD" --arg pull "$PULL" --arg base "$GITHUB_SHA" \
+            '{resources:{repositories:{self:{refName:"refs/heads/main",version:$base}}},templateParameters:{head:$head,pull:$pull}}')
+          id=$(ado -H 'Content-Type: application/json' -d "$body" "$endpoint?api-version=7.1" | jq -er .id)
+          [[ "$id" =~ ^[0-9]+$ ]]
+          echo "[Azure run $id]($ADO/_build/results?buildId=$id)" >> "$GITHUB_STEP_SUMMARY"
+          for attempt in {1..210}; do
+            run=$(ado "$endpoint/$id?api-version=7.1")
+            if [[ $(jq -r .state <<< "$run") == completed ]]; then
+              jq -e '.result=="succeeded"' <<< "$run" >/dev/null
+              ado "$ADO/_apis/build/builds/$id/artifacts?api-version=7.1" | jq -e 'any(.value[]; .name=="live-results")' >/dev/null
+              exit 0
+            fi
+            sleep 30
+          done
+          exit 1
+  report:
+    if: always() && needs.identify.result == 'success'
+    needs: [identify, lab]
+    runs-on: ubuntu-latest
+    permissions: {statuses: write}
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ inputs.head }}
+          RESULT: ${{ needs.lab.result }}
+        run: |
+          state=failure
+          if [[ "$RESULT" == success ]]; then state=success; fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$state" -f context=lab/browser-graph \
+            -f description="Protected browser validation: $RESULT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          test "$state" = success
